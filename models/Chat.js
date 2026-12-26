@@ -1,0 +1,41 @@
+
+const mongoose = require("mongoose");
+
+const chatSchema = new mongoose.Schema(
+    {
+        matchId: {
+            type: String,
+            required: true,
+            index: true
+        },
+
+        userId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true
+        },
+
+        userName: {
+            type: String,
+            required: true
+        },
+
+        text: {
+            type: String,
+            required: true,
+            trim: true,
+            maxlength: 300
+        }
+    },
+    {
+        timestamps: true
+    }
+);
+
+// Efficient match chat history queries
+chatSchema.index({
+    matchId: 1,
+    createdAt: -1
+});
+
+module.exports = mongoose.model("Chat", chatSchema);
