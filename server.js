@@ -72,31 +72,68 @@ const PORT = process.env.PORT || 5000;
 app.disable("x-powered-by");
 
 // ==========================================
-// 5. SECURITY MIDDLEWARE
+// 5. CORS + SECURITY MIDDLEWARE
 // ==========================================
-
-app.use(helmet());
 
 const allowedOrigins = [
     "http://localhost:5173",
+    "https://crickbuzzcom.netlify.app",
     process.env.FRONTEND_URL
-].filter(Boolean);
+]
+    .filter(Boolean)
+    .map((origin) => origin.trim().replace(/\/+$/, ""));
 
-app.use(cors({
+const corsOptions = {
     origin: (origin, callback) => {
-
-        if (!origin || allowedOrigins.includes(origin)) {
+        // Allow requests without an Origin header
+        if (!origin) {
             return callback(null, true);
         }
+
+        const normalizedOrigin = origin.replace(/\/+$/, "");
+
+        if (allowedOrigins.includes(normalizedOrigin)) {
+            return callback(null, true);
+        }
+
+        console.error("CORS Blocked Origin:", origin);
 
         return callback(
             new Error("CORS: Origin not allowed")
         );
     },
-    credentials: true
-}));
 
-app.use(express.json({ limit: "1mb" }));
+    methods: [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS"
+    ],
+
+    allowedHeaders: [
+        "Content-Type",
+        "Authorization"
+    ],
+
+    credentials: true,
+
+    optionsSuccessStatus: 204
+};
+
+// CORS must run before security middleware and API routes
+app.use(cors(corsOptions));
+
+console.log("Allowed Frontend Origins:", allowedOrigins);
+
+// Security headers
+app.use(helmet());
+
+// Request body parsing
+app.use(express.json({
+    limit: "1mb"
+}));
 
 app.use(express.urlencoded({
     extended: true
@@ -112,6 +149,7 @@ const io = new Server(server, {
         methods: ["GET", "POST"],
         credentials: true
     },
+
     transports: ["websocket", "polling"]
 });
 
@@ -134,7 +172,6 @@ const matchClients = new Map();
 // ==========================================
 
 const sendBall = (ws, ball) => {
-
     if (ws.readyState !== WebSocket.OPEN) {
         return;
     }
@@ -159,7 +196,6 @@ const sendBall = (ws, ball) => {
 // ==========================================
 
 const publishBall = (matchId, ball) => {
-
     if (!matchId || !ball) {
         return;
     }
@@ -175,17 +211,13 @@ const publishBall = (matchId, ball) => {
     }
 
     clients.forEach((ws) => {
-
         if (ws.readyState !== WebSocket.OPEN) {
             return;
         }
 
         if (ws.isReplaying) {
-
             ws.liveQueue.push(ball);
-
         } else {
-
             sendBall(ws, ball);
         }
     });
@@ -196,18 +228,14 @@ const publishBall = (matchId, ball) => {
 // ==========================================
 
 server.on("upgrade", (request, socket, head) => {
-
     let url;
 
     try {
-
         url = new URL(
             request.url,
             `http://${request.headers.host}`
         );
-
     } catch (error) {
-
         socket.destroy();
         return;
     }
@@ -231,7 +259,6 @@ server.on("upgrade", (request, socket, head) => {
         !Number.isSafeInteger(since) ||
         since < 0
     ) {
-
         socket.write(
             "HTTP/1.1 400 Bad Request\r\n\r\n"
         );
@@ -245,13 +272,9 @@ server.on("upgrade", (request, socket, head) => {
         socket,
         head,
         (ws) => {
-
             ws.matchId = matchId;
-
             ws.lastSeq = since;
-
             ws.isReplaying = true;
-
             ws.liveQueue = [];
 
             wss.emit("connection", ws, request);
@@ -264,7 +287,6 @@ server.on("upgrade", (request, socket, head) => {
 // ==========================================
 
 wss.on("connection", async (ws) => {
-
     const matchId = ws.matchId;
 
     console.log(
@@ -273,7 +295,6 @@ wss.on("connection", async (ws) => {
 
     // Create match client group
     if (!matchClients.has(matchId)) {
-
         matchClients.set(matchId, new Set());
     }
 
@@ -283,11 +304,9 @@ wss.on("connection", async (ws) => {
 
     // Handle disconnect
     ws.on("close", () => {
-
         clients.delete(ws);
 
         if (clients.size === 0) {
-
             matchClients.delete(matchId);
         }
 
@@ -298,7 +317,6 @@ wss.on("connection", async (ws) => {
 
     // Handle errors
     ws.on("error", (error) => {
-
         console.error(
             "WebSocket Error:",
             error.message
@@ -306,7 +324,6 @@ wss.on("connection", async (ws) => {
     });
 
     try {
-
         // Fetch missed balls from MongoDB
         const missedBalls = await Ball.find({
             matchId,
@@ -319,7 +336,6 @@ wss.on("connection", async (ws) => {
 
         // Send missed balls
         for (const ball of missedBalls) {
-
             if (ws.readyState !== WebSocket.OPEN) {
                 return;
             }
@@ -329,7 +345,6 @@ wss.on("connection", async (ws) => {
 
         // Send new balls collected during replay
         while (ws.readyState === WebSocket.OPEN) {
-
             ws.liveQueue.sort(
                 (a, b) => Number(a.seq) - Number(b.seq)
             );
@@ -339,7 +354,6 @@ wss.on("connection", async (ws) => {
             ws.liveQueue = [];
 
             for (const ball of pendingBalls) {
-
                 if (ws.readyState !== WebSocket.OPEN) {
                     return;
                 }
@@ -349,9 +363,7 @@ wss.on("connection", async (ws) => {
 
             // Replay completed
             if (ws.liveQueue.length === 0) {
-
                 ws.isReplaying = false;
-
                 break;
             }
         }
@@ -361,14 +373,12 @@ wss.on("connection", async (ws) => {
         );
 
     } catch (error) {
-
         console.error(
             "WebSocket Replay Error:",
             error.message
         );
 
         if (ws.readyState === WebSocket.OPEN) {
-
             ws.send(JSON.stringify({
                 type: "error",
                 message: "Unable to replay missed balls"
@@ -384,7 +394,6 @@ wss.on("connection", async (ws) => {
 // ==========================================
 
 io.on("connection", (socket) => {
-
     console.log(
         "Socket.IO Connected:",
         socket.id
@@ -392,7 +401,6 @@ io.on("connection", (socket) => {
 
     // Join match room
     socket.on("joinMatch", (matchId) => {
-
         if (
             typeof matchId !== "string" ||
             !matchId.trim()
@@ -411,7 +419,6 @@ io.on("connection", (socket) => {
 
     // Leave match room
     socket.on("leaveMatch", (matchId) => {
-
         if (
             typeof matchId !== "string" ||
             !matchId.trim()
@@ -426,7 +433,6 @@ io.on("connection", (socket) => {
 
     // Disconnect
     socket.on("disconnect", () => {
-
         console.log(
             "Socket.IO Disconnected:",
             socket.id
@@ -439,7 +445,6 @@ io.on("connection", (socket) => {
 // ==========================================
 
 const authLimiter = rateLimit({
-
     windowMs: 15 * 60 * 1000,
 
     limit: 30,
@@ -459,12 +464,10 @@ const authLimiter = rateLimit({
 // ==========================================
 
 app.get("/api/health", (req, res) => {
-
     const dbConnected =
         mongoose.connection.readyState === 1;
 
     res.status(200).json({
-
         success: true,
 
         status: "ok",
@@ -517,9 +520,7 @@ app.use("/api/ai", aiRoutes);
 // ==========================================
 
 app.use((req, res) => {
-
     res.status(404).json({
-
         success: false,
 
         message: `Route not found: ${req.method} ${req.originalUrl}`
@@ -531,7 +532,6 @@ app.use((req, res) => {
 // ==========================================
 
 app.use((err, req, res, next) => {
-
     console.error(
         "Server Error:",
         err.message
@@ -545,7 +545,6 @@ app.use((err, req, res, next) => {
         err.statusCode || err.status || 500;
 
     res.status(statusCode).json({
-
         success: false,
 
         message:
@@ -565,7 +564,6 @@ let isRefreshing = false;
 let syncInterval = null;
 
 const refreshScores = async () => {
-
     if (isRefreshing) {
         return;
     }
@@ -573,7 +571,6 @@ const refreshScores = async () => {
     isRefreshing = true;
 
     try {
-
         console.log(
             "Fetching latest cricket scores..."
         );
@@ -585,14 +582,12 @@ const refreshScores = async () => {
         );
 
     } catch (error) {
-
         console.error(
             "Automatic Refresh Error:",
             error.message
         );
 
     } finally {
-
         isRefreshing = false;
     }
 };
@@ -604,14 +599,12 @@ const refreshScores = async () => {
 let simulatorStarted = false;
 
 const startBackgroundServices = async () => {
-
     console.log("--------------------------------");
     console.log("Starting Background Services...");
     console.log("--------------------------------");
 
     // Optional external Cricket API refresh
     if (process.env.ENABLE_CRICKET_REFRESH === "true") {
-
         const refreshInterval =
             Number(process.env.CRICKET_REFRESH_INTERVAL) || 300000;
 
@@ -624,7 +617,6 @@ const startBackgroundServices = async () => {
 
         // Automatic refresh
         if (!syncInterval) {
-
             syncInterval = setInterval(
                 refreshScores,
                 refreshInterval
@@ -636,7 +628,6 @@ const startBackgroundServices = async () => {
         );
 
     } else {
-
         console.log(
             "Automatic Cricket API Refresh: Disabled"
         );
@@ -644,9 +635,7 @@ const startBackgroundServices = async () => {
 
     // Demo Simulator
     if (!simulatorStarted) {
-
         try {
-
             startBallSimulator(io);
 
             simulatorStarted = true;
@@ -656,7 +645,6 @@ const startBackgroundServices = async () => {
             );
 
         } catch (error) {
-
             console.error(
                 "Demo Simulator Error:",
                 error.message
@@ -674,17 +662,14 @@ const startBackgroundServices = async () => {
 // ==========================================
 
 const startServer = () => {
-
     // Validate required environment variables
     if (!process.env.MONGO_URI) {
-
         console.error(
             "MONGO_URI is missing in environment variables"
         );
     }
 
     if (!process.env.JWT_SECRET) {
-
         console.warn(
             "WARNING: JWT_SECRET is missing"
         );
@@ -692,7 +677,6 @@ const startServer = () => {
 
     // Start HTTP server BEFORE MongoDB connection
     server.listen(PORT, "0.0.0.0", () => {
-
         console.log("--------------------------------");
         console.log("Krikbuzz Live Backend Started");
         console.log("Port:", PORT);
@@ -702,12 +686,10 @@ const startServer = () => {
         console.log("Standard WebSocket: /ws");
         console.log("AI Assistant: Ready");
         console.log("--------------------------------");
-
     });
 
     // Handle server errors
     server.on("error", (error) => {
-
         console.error(
             "HTTP Server Error:",
             error.message
@@ -717,7 +699,6 @@ const startServer = () => {
     // MongoDB connection in background
     connectDB()
         .then(async () => {
-
             console.log("--------------------------------");
             console.log("MongoDB Connected");
             console.log("--------------------------------");
@@ -726,7 +707,6 @@ const startServer = () => {
 
         })
         .catch((error) => {
-
             console.error(
                 "MongoDB Connection Error:",
                 error.message
@@ -741,7 +721,6 @@ const startServer = () => {
 let isShuttingDown = false;
 
 const shutdown = (signal) => {
-
     if (isShuttingDown) {
         return;
     }
@@ -754,23 +733,18 @@ const shutdown = (signal) => {
 
     // Stop score refresh
     if (syncInterval) {
-
         clearInterval(syncInterval);
-
         syncInterval = null;
     }
 
     // Close WebSocket clients
     wss.clients.forEach((client) => {
-
         client.close(1001, "Server shutting down");
     });
 
     // Close Socket.IO and HTTP server
     io.close(async () => {
-
         try {
-
             await mongoose.disconnect();
 
             console.log("MongoDB Disconnected");
@@ -782,7 +756,6 @@ const shutdown = (signal) => {
             process.exit(0);
 
         } catch (error) {
-
             console.error(
                 "Shutdown Error:",
                 error.message
@@ -794,11 +767,8 @@ const shutdown = (signal) => {
 
     // Force shutdown if graceful shutdown hangs
     setTimeout(() => {
-
         console.error("Forced Server Shutdown");
-
         process.exit(1);
-
     }, 10000).unref();
 };
 
@@ -807,12 +777,10 @@ const shutdown = (signal) => {
 // ==========================================
 
 process.on("SIGTERM", () => {
-
     shutdown("SIGTERM");
 });
 
 process.on("SIGINT", () => {
-
     shutdown("SIGINT");
 });
 
