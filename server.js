@@ -1,24 +1,49 @@
+
+"use strict";
+
+// ==========================================
+// 1. ENVIRONMENT CONFIGURATION
+// ==========================================
+
+require("dotenv").config();
+
 const dns = require("node:dns");
 
-// Use Windows DNS resolver
-dns.setServers(["10.86.169.121"]);
+// Local DNS only (never use local DNS on Render)
+if (
+    process.env.NODE_ENV !== "production" &&
+    process.env.LOCAL_DNS_SERVER
+) {
+    dns.setServers([process.env.LOCAL_DNS_SERVER]);
 
-require("dotenv").config();
-// 1. Environment Variables
-require("dotenv").config();
+    console.log(
+        "Custom DNS enabled:",
+        process.env.LOCAL_DNS_SERVER
+    );
+}
 
-// 2. Import Packages
+// ==========================================
+// 2. IMPORT PACKAGES
+// ==========================================
+
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const http = require("node:http");
+const mongoose = require("mongoose");
+
 const { Server } = require("socket.io");
 const WebSocket = require("ws");
 const { rateLimit } = require("express-rate-limit");
 
-// 3. Import Routes, Database and Services
+// ==========================================
+// 3. IMPORT PROJECT FILES
+// ==========================================
+
+// Database
 const connectDB = require("./config/db");
 
+// Routes
 const authRoutes = require("./routes/authRoutes");
 const matchRoutes = require("./routes/matchRoutes");
 const cricketRoutes = require("./routes/cricketRoutes");
@@ -27,180 +52,306 @@ const predictionRoutes = require("./routes/predictionRoutes");
 const chatRoutes = require("./routes/chatRoutes");
 const ballRoutes = require("./routes/ballRoutes");
 
+// Controllers and Models
 const { syncMatches } = require("./controllers/cricketController");
 const Ball = require("./models/Ball");
+
+// Services
 const { startBallSimulator } = require("./services/ballSimulator");
 
-// 4. Create Express App
+// ==========================================
+// 4. CREATE EXPRESS APP
+// ==========================================
+
 const app = express();
 
+const server = http.createServer(app);
+
+const PORT = process.env.PORT || 5000;
+
 app.disable("x-powered-by");
+
+// ==========================================
+// 5. SECURITY MIDDLEWARE
+// ==========================================
+
 app.use(helmet());
 
-const frontendURL =
-    process.env.FRONTEND_URL || "http://localhost:5173";
+const allowedOrigins = [
+    "http://localhost:5173",
+    process.env.FRONTEND_URL
+].filter(Boolean);
 
 app.use(cors({
-    origin: frontendURL
+    origin: (origin, callback) => {
+
+        if (!origin || allowedOrigins.includes(origin)) {
+            return callback(null, true);
+        }
+
+        return callback(
+            new Error("CORS: Origin not allowed")
+        );
+    },
+    credentials: true
 }));
 
 app.use(express.json({ limit: "1mb" }));
-app.use(express.urlencoded({ extended: true }));
 
-// 5. Create HTTP Server
-const server = http.createServer(app);
+app.use(express.urlencoded({
+    extended: true
+}));
 
-// 6. Create Socket.IO Server
+// ==========================================
+// 6. SOCKET.IO SERVER
+// ==========================================
+
 const io = new Server(server, {
     cors: {
-        origin: frontendURL,
-        methods: ["GET", "POST"]
-    }
+        origin: allowedOrigins,
+        methods: ["GET", "POST"],
+        credentials: true
+    },
+    transports: ["websocket", "polling"]
 });
 
 app.set("io", io);
 
-// 7. Standard WebSocket Server
+// ==========================================
+// 7. STANDARD WEBSOCKET SERVER
+// ==========================================
+
 const wss = new WebSocket.Server({
     noServer: true,
     maxPayload: 1024
 });
 
+// Store connected clients by match ID
 const matchClients = new Map();
 
-// Send one ball to WebSocket client
+// ==========================================
+// 8. SEND BALL TO WEBSOCKET CLIENT
+// ==========================================
+
 const sendBall = (ws, ball) => {
-    if (ws.readyState !== WebSocket.OPEN) return;
-    if (ball.seq <= ws.lastSeq) return;
+
+    if (ws.readyState !== WebSocket.OPEN) {
+        return;
+    }
+
+    const seq = Number(ball.seq);
+
+    if (!Number.isSafeInteger(seq) || seq <= ws.lastSeq) {
+        return;
+    }
 
     ws.send(JSON.stringify({
         type: "ball",
-        seq: ball.seq,
+        seq,
         ball
     }));
 
-    ws.lastSeq = ball.seq;
+    ws.lastSeq = seq;
 };
 
-// Publish new ball
+// ==========================================
+// 9. PUBLISH NEW BALL
+// ==========================================
+
 const publishBall = (matchId, ball) => {
-    if (!matchId || !ball ||
-        !Number.isSafeInteger(Number(ball.seq))) {
+
+    if (!matchId || !ball) {
+        return;
+    }
+
+    if (!Number.isSafeInteger(Number(ball.seq))) {
         return;
     }
 
     const clients = matchClients.get(String(matchId));
 
-    if (!clients) return;
+    if (!clients) {
+        return;
+    }
 
     clients.forEach((ws) => {
-        if (ws.readyState !== WebSocket.OPEN) return;
+
+        if (ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
 
         if (ws.isReplaying) {
+
             ws.liveQueue.push(ball);
+
         } else {
+
             sendBall(ws, ball);
         }
     });
 };
 
-// 8. WebSocket Upgrade Handler
+// ==========================================
+// 10. WEBSOCKET UPGRADE HANDLER
+// ==========================================
+
 server.on("upgrade", (request, socket, head) => {
+
     let url;
 
     try {
+
         url = new URL(
             request.url,
             `http://${request.headers.host}`
         );
+
     } catch (error) {
+
         socket.destroy();
         return;
     }
 
-    // Socket.IO handles its own upgrade requests
-    if (url.pathname !== "/ws") return;
+    // Socket.IO manages its own upgrade requests
+    if (url.pathname !== "/ws") {
+        return;
+    }
 
     const matchId = url.searchParams.get("matchId");
-    const sinceValue = url.searchParams.get("since") || "0";
+
+    const sinceValue =
+        url.searchParams.get("since") || "0";
+
     const since = Number(sinceValue);
 
+    // Validate WebSocket request
     if (
         !matchId ||
         matchId.length > 100 ||
         !Number.isSafeInteger(since) ||
         since < 0
     ) {
-        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+
+        socket.write(
+            "HTTP/1.1 400 Bad Request\r\n\r\n"
+        );
+
         socket.destroy();
         return;
     }
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-        ws.matchId = matchId;
-        ws.lastSeq = since;
-        ws.isReplaying = true;
-        ws.liveQueue = [];
+    wss.handleUpgrade(
+        request,
+        socket,
+        head,
+        (ws) => {
 
-        wss.emit("connection", ws, request);
-    });
+            ws.matchId = matchId;
+
+            ws.lastSeq = since;
+
+            ws.isReplaying = true;
+
+            ws.liveQueue = [];
+
+            wss.emit("connection", ws, request);
+        }
+    );
 });
 
-// 9. WebSocket Connection and Replay
+// ==========================================
+// 11. WEBSOCKET CONNECTION AND REPLAY
+// ==========================================
+
 wss.on("connection", async (ws) => {
+
     const matchId = ws.matchId;
 
     console.log(
         `WebSocket connected | Match: ${matchId} | Since: ${ws.lastSeq}`
     );
 
+    // Create match client group
     if (!matchClients.has(matchId)) {
+
         matchClients.set(matchId, new Set());
     }
 
     const clients = matchClients.get(matchId);
+
     clients.add(ws);
 
+    // Handle disconnect
     ws.on("close", () => {
+
         clients.delete(ws);
 
         if (clients.size === 0) {
+
             matchClients.delete(matchId);
         }
 
-        console.log(`WebSocket disconnected | Match: ${matchId}`);
+        console.log(
+            `WebSocket disconnected | Match: ${matchId}`
+        );
     });
 
+    // Handle errors
     ws.on("error", (error) => {
-        console.error("WebSocket error:", error.message);
+
+        console.error(
+            "WebSocket Error:",
+            error.message
+        );
     });
 
     try {
+
+        // Fetch missed balls from MongoDB
         const missedBalls = await Ball.find({
             matchId,
-            seq: { $gt: ws.lastSeq }
+            seq: {
+                $gt: ws.lastSeq
+            }
         })
             .sort({ seq: 1 })
             .lean();
 
+        // Send missed balls
         for (const ball of missedBalls) {
-            if (ws.readyState !== WebSocket.OPEN) return;
+
+            if (ws.readyState !== WebSocket.OPEN) {
+                return;
+            }
+
             sendBall(ws, ball);
         }
 
+        // Send new balls collected during replay
         while (ws.readyState === WebSocket.OPEN) {
-            ws.liveQueue.sort((a, b) => a.seq - b.seq);
+
+            ws.liveQueue.sort(
+                (a, b) => Number(a.seq) - Number(b.seq)
+            );
 
             const pendingBalls = ws.liveQueue;
+
             ws.liveQueue = [];
 
             for (const ball of pendingBalls) {
-                if (ws.readyState !== WebSocket.OPEN) return;
+
+                if (ws.readyState !== WebSocket.OPEN) {
+                    return;
+                }
+
                 sendBall(ws, ball);
             }
 
+            // Replay completed
             if (ws.liveQueue.length === 0) {
+
                 ws.isReplaying = false;
+
                 break;
             }
         }
@@ -210,9 +361,14 @@ wss.on("connection", async (ws) => {
         );
 
     } catch (error) {
-        console.error("WebSocket replay error:", error);
+
+        console.error(
+            "WebSocket Replay Error:",
+            error.message
+        );
 
         if (ws.readyState === WebSocket.OPEN) {
+
             ws.send(JSON.stringify({
                 type: "error",
                 message: "Unable to replay missed balls"
@@ -223,79 +379,175 @@ wss.on("connection", async (ws) => {
     }
 });
 
-// 10. Socket.IO Connection
-io.on("connection", (socket) => {
-    console.log("Socket.IO connected:", socket.id);
+// ==========================================
+// 12. SOCKET.IO CONNECTION
+// ==========================================
 
+io.on("connection", (socket) => {
+
+    console.log(
+        "Socket.IO Connected:",
+        socket.id
+    );
+
+    // Join match room
     socket.on("joinMatch", (matchId) => {
-        if (typeof matchId !== "string" || !matchId.trim()) {
+
+        if (
+            typeof matchId !== "string" ||
+            !matchId.trim()
+        ) {
             return;
         }
 
         const room = `match:${matchId.trim()}`;
+
         socket.join(room);
 
-        console.log(`${socket.id} joined ${room}`);
+        console.log(
+            `${socket.id} joined ${room}`
+        );
     });
 
+    // Leave match room
     socket.on("leaveMatch", (matchId) => {
-        if (typeof matchId !== "string" || !matchId.trim()) {
+
+        if (
+            typeof matchId !== "string" ||
+            !matchId.trim()
+        ) {
             return;
         }
 
-        socket.leave(`match:${matchId.trim()}`);
+        const room = `match:${matchId.trim()}`;
+
+        socket.leave(room);
     });
 
+    // Disconnect
     socket.on("disconnect", () => {
-        console.log("Socket.IO disconnected:", socket.id);
+
+        console.log(
+            "Socket.IO Disconnected:",
+            socket.id
+        );
     });
 });
 
-// 11. Authentication Rate Limiter
+// ==========================================
+// 13. AUTHENTICATION RATE LIMITER
+// ==========================================
+
 const authLimiter = rateLimit({
+
     windowMs: 15 * 60 * 1000,
+
     limit: 30,
+
     standardHeaders: true,
+
     legacyHeaders: false,
+
     message: {
         success: false,
         message: "Too many requests. Please try again later."
     }
 });
 
-// 12. Health Check
+// ==========================================
+// 14. HEALTH CHECK API
+// ==========================================
+
 app.get("/api/health", (req, res) => {
+
+    const dbConnected =
+        mongoose.connection.readyState === 1;
+
     res.status(200).json({
+
+        success: true,
+
         status: "ok",
-        service: "Krikbuzz Live Backend"
+
+        service: "Krikbuzz Live Backend",
+
+        server: "Online",
+
+        database: dbConnected
+            ? "Connected"
+            : "Disconnected",
+
+        socket: "Ready",
+
+        websocket: "Ready",
+
+        uptime: process.uptime(),
+
+        timestamp: new Date().toISOString()
     });
 });
 
-// 13. API Routes
+// ==========================================
+// 15. API ROUTES
+// ==========================================
+
+// Ball Routes
 app.use("/api/matches", ballRoutes);
+
+// Fan Chat
 app.use("/api/matches", chatRoutes);
+
+// Predictions
 app.use("/api/matches", predictionRoutes);
+
+// Authentication
 app.use("/api/auth", authLimiter, authRoutes);
+
+// Matches
 app.use("/api/matches", matchRoutes);
+
+// Cricket API
 app.use("/api/cricket", cricketRoutes);
+
+// AI Assistant
 app.use("/api/ai", aiRoutes);
 
-// 14. 404 Handler
+// ==========================================
+// 16. 404 HANDLER
+// ==========================================
+
 app.use((req, res) => {
+
     res.status(404).json({
+
         success: false,
-        message: "Route not found"
+
+        message: `Route not found: ${req.method} ${req.originalUrl}`
     });
 });
 
-// 15. Global Error Handler
-app.use((err, req, res, next) => {
-    console.error("Error:", err);
+// ==========================================
+// 17. GLOBAL ERROR HANDLER
+// ==========================================
 
-    const statusCode = err.statusCode || err.status || 500;
+app.use((err, req, res, next) => {
+
+    console.error(
+        "Server Error:",
+        err.message
+    );
+
+    if (res.headersSent) {
+        return next(err);
+    }
+
+    const statusCode =
+        err.statusCode || err.status || 500;
 
     res.status(statusCode).json({
+
         success: false,
+
         message:
             statusCode === 500 &&
             process.env.NODE_ENV === "production"
@@ -304,80 +556,276 @@ app.use((err, req, res, next) => {
     });
 });
 
-// 16. Automatic Cricket Score Refresh
+// ==========================================
+// 18. CRICKET SCORE REFRESH
+// ==========================================
+
 let isRefreshing = false;
 
+let syncInterval = null;
+
 const refreshScores = async () => {
-    if (isRefreshing) return;
+
+    if (isRefreshing) {
+        return;
+    }
 
     isRefreshing = true;
 
     try {
-        console.log("Fetching latest cricket scores...");
+
+        console.log(
+            "Fetching latest cricket scores..."
+        );
+
         await syncMatches(io);
-        console.log("Automatic score refresh completed");
+
+        console.log(
+            "Automatic score refresh completed"
+        );
+
     } catch (error) {
-        console.error("Automatic refresh error:", error.message);
+
+        console.error(
+            "Automatic Refresh Error:",
+            error.message
+        );
+
     } finally {
+
         isRefreshing = false;
     }
 };
 
-// 17. Start Server
-const startServer = async () => {
-    try {
-        if (!process.env.MONGO_URI || !process.env.JWT_SECRET) {
-            throw new Error("MONGO_URI and JWT_SECRET are required");
+// ==========================================
+// 19. BACKGROUND SERVICES
+// ==========================================
+
+let simulatorStarted = false;
+
+const startBackgroundServices = async () => {
+
+    console.log("--------------------------------");
+    console.log("Starting Background Services...");
+    console.log("--------------------------------");
+
+    // Optional external Cricket API refresh
+    if (process.env.ENABLE_CRICKET_REFRESH === "true") {
+
+        const refreshInterval =
+            Number(process.env.CRICKET_REFRESH_INTERVAL) || 300000;
+
+        console.log(
+            "Automatic Cricket API Refresh: Enabled"
+        );
+
+        // Initial refresh
+        await refreshScores();
+
+        // Automatic refresh
+        if (!syncInterval) {
+
+            syncInterval = setInterval(
+                refreshScores,
+                refreshInterval
+            );
         }
 
-        await connectDB();
+        console.log(
+            `Refresh Interval: ${refreshInterval / 1000} seconds`
+        );
 
-        const PORT = process.env.PORT || 5000;
+    } else {
 
-        server.listen(PORT, () => {
-            console.log("--------------------------------");
-            console.log("Krikbuzz Live Backend Started");
-            console.log(`Port: ${PORT}`);
-            console.log("MongoDB: Connected");
-            console.log("Socket.IO: Ready");
-            console.log("Standard WebSocket: /ws");
-            console.log("AI Assistant: Ready");
-            console.log("--------------------------------");
-
-            // External Cricket API refresh is OFF by default.
-            // Enable it from Render environment variables when quota is available.
-            if (process.env.ENABLE_CRICKET_REFRESH === "true") {
-                console.log("Automatic Score Refresh: Enabled");
-
-                refreshScores();
-
-                const refreshInterval =
-                    Number(process.env.CRICKET_REFRESH_INTERVAL) || 300000;
-
-                setInterval(refreshScores, refreshInterval);
-
-                console.log(
-                    `Refresh Interval: ${refreshInterval / 1000} seconds`
-                );
-            } else {
-                console.log("Automatic Cricket API Refresh: Disabled");
-            }
-
-            // Demo simulator remains enabled
-            startBallSimulator(io);
-            console.log("Demo Ball Simulator: Started");
-        });
-
-    } catch (error) {
-        console.error("Server Error:", error.message);
-        process.exit(1);
+        console.log(
+            "Automatic Cricket API Refresh: Disabled"
+        );
     }
+
+    // Demo Simulator
+    if (!simulatorStarted) {
+
+        try {
+
+            startBallSimulator(io);
+
+            simulatorStarted = true;
+
+            console.log(
+                "Demo Ball Simulator Started"
+            );
+
+        } catch (error) {
+
+            console.error(
+                "Demo Simulator Error:",
+                error.message
+            );
+        }
+    }
+
+    console.log("--------------------------------");
+    console.log("Background Services Ready");
+    console.log("--------------------------------");
 };
 
-// 18. Run Application
+// ==========================================
+// 20. SERVER STARTUP
+// ==========================================
+
+const startServer = () => {
+
+    // Validate required environment variables
+    if (!process.env.MONGO_URI) {
+
+        console.error(
+            "MONGO_URI is missing in environment variables"
+        );
+    }
+
+    if (!process.env.JWT_SECRET) {
+
+        console.warn(
+            "WARNING: JWT_SECRET is missing"
+        );
+    }
+
+    // Start HTTP server BEFORE MongoDB connection
+    server.listen(PORT, "0.0.0.0", () => {
+
+        console.log("--------------------------------");
+        console.log("Krikbuzz Live Backend Started");
+        console.log("Port:", PORT);
+        console.log("HTTP Server: Ready");
+        console.log("MongoDB: Connecting...");
+        console.log("Socket.IO: Ready");
+        console.log("Standard WebSocket: /ws");
+        console.log("AI Assistant: Ready");
+        console.log("--------------------------------");
+
+    });
+
+    // Handle server errors
+    server.on("error", (error) => {
+
+        console.error(
+            "HTTP Server Error:",
+            error.message
+        );
+    });
+
+    // MongoDB connection in background
+    connectDB()
+        .then(async () => {
+
+            console.log("--------------------------------");
+            console.log("MongoDB Connected");
+            console.log("--------------------------------");
+
+            await startBackgroundServices();
+
+        })
+        .catch((error) => {
+
+            console.error(
+                "MongoDB Connection Error:",
+                error.message
+            );
+        });
+};
+
+// ==========================================
+// 21. GRACEFUL SHUTDOWN
+// ==========================================
+
+let isShuttingDown = false;
+
+const shutdown = (signal) => {
+
+    if (isShuttingDown) {
+        return;
+    }
+
+    isShuttingDown = true;
+
+    console.log(
+        `${signal} received. Shutting down server...`
+    );
+
+    // Stop score refresh
+    if (syncInterval) {
+
+        clearInterval(syncInterval);
+
+        syncInterval = null;
+    }
+
+    // Close WebSocket clients
+    wss.clients.forEach((client) => {
+
+        client.close(1001, "Server shutting down");
+    });
+
+    // Close Socket.IO and HTTP server
+    io.close(async () => {
+
+        try {
+
+            await mongoose.disconnect();
+
+            console.log("MongoDB Disconnected");
+
+            console.log(
+                "Krikbuzz Server Shutdown Complete"
+            );
+
+            process.exit(0);
+
+        } catch (error) {
+
+            console.error(
+                "Shutdown Error:",
+                error.message
+            );
+
+            process.exit(1);
+        }
+    });
+
+    // Force shutdown if graceful shutdown hangs
+    setTimeout(() => {
+
+        console.error("Forced Server Shutdown");
+
+        process.exit(1);
+
+    }, 10000).unref();
+};
+
+// ==========================================
+// 22. PROCESS SIGNALS
+// ==========================================
+
+process.on("SIGTERM", () => {
+
+    shutdown("SIGTERM");
+});
+
+process.on("SIGINT", () => {
+
+    shutdown("SIGINT");
+});
+
+// ==========================================
+// 23. START APPLICATION
+// ==========================================
+
 startServer();
 
-// Export
+// ==========================================
+// 24. EXPORT
+// ==========================================
+
 module.exports = {
     app,
     server,
