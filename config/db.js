@@ -1,8 +1,20 @@
 
+const dns = require("node:dns");
 const mongoose = require("mongoose");
 
-let isConnecting = false;
+// 1. DNS Configuration
+if (process.env.LOCAL_DNS_SERVER) {
+    dns.setServers([process.env.LOCAL_DNS_SERVER]);
+    console.log("Custom DNS enabled:", process.env.LOCAL_DNS_SERVER);
+}
 
+// 2. Configuration
+const BASE_DELAY = 2000;
+const MAX_DELAY = 15000;
+
+let connectionPromise = null;
+
+// 3. MongoDB Events
 mongoose.connection.on("connected", () => {
     console.log("MongoDB Connected Successfully");
 });
@@ -15,71 +27,78 @@ mongoose.connection.on("error", (error) => {
     console.error("MongoDB Error:", error.message);
 });
 
+// 4. Wait Function
 const wait = (ms) =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
-const connectDB = async () => {
-    if (mongoose.connection.readyState === 1) {
-        return true;
+// 5. Connection with Infinite Retry
+const connectWithRetry = async () => {
+
+    if (!process.env.MONGO_URI) {
+        throw new Error("MONGO_URI is missing in .env file");
     }
 
-    if (isConnecting) {
-        return false;
-    }
+    let attempt = 0;
 
-    isConnecting = true;
+    while (mongoose.connection.readyState !== 1) {
+        attempt++;
 
-    let retryCount = 0;
+        try {
+            console.log(`Connecting to MongoDB... Attempt ${attempt}`);
 
-    try {
-        while (mongoose.connection.readyState !== 1) {
-            try {
-                if (!process.env.MONGO_URI) {
-                    throw new Error("MONGO_URI is missing");
-                }
+            await mongoose.connect(process.env.MONGO_URI, {
+                serverSelectionTimeoutMS: 10000,
+                connectTimeoutMS: 10000,
+                socketTimeoutMS: 45000,
+                maxPoolSize: 10,
+                minPoolSize: 0
+            });
 
-                retryCount++;
+            console.log("MongoDB Connection Successful");
 
-                console.log(
-                    `Connecting to MongoDB... Attempt ${retryCount}`
-                );
+            return true;
 
-                await mongoose.connect(process.env.MONGO_URI, {
-                    serverSelectionTimeoutMS: 15000,
-                    connectTimeoutMS: 15000,
-                    socketTimeoutMS: 45000,
-                    maxPoolSize: 10,
-                    minPoolSize: 0
-                });
+        } catch (error) {
 
-                console.log("MongoDB connection successful");
+            console.error(
+                "MongoDB Connection Failed:",
+                error.message
+            );
 
-                return true;
+            const retryDelay = Math.min(
+                BASE_DELAY * Math.pow(2, Math.min(attempt - 1, 3)),
+                MAX_DELAY
+            );
 
-            } catch (error) {
-                console.error(
-                    "MongoDB Connection Failed:",
-                    error.message
-                );
+            console.log(
+                `Retrying in ${retryDelay / 1000} seconds...`
+            );
 
-                const retryDelay = Math.min(
-                    5000 * Math.pow(2, Math.min(retryCount - 1, 3)),
-                    30000
-                );
-
-                console.log(
-                    `Retrying in ${retryDelay / 1000} seconds...`
-                );
-
-                await wait(retryDelay);
-            }
+            await wait(retryDelay);
         }
-
-        return true;
-
-    } finally {
-        isConnecting = false;
     }
+
+    return true;
 };
 
+// 6. Main Connection Function
+const connectDB = () => {
+
+    if (mongoose.connection.readyState === 1) {
+        return Promise.resolve(true);
+    }
+
+    if (connectionPromise) {
+        return connectionPromise;
+    }
+
+    connectionPromise = connectWithRetry()
+        .finally(() => {
+            connectionPromise = null;
+        });
+
+    return connectionPromise;
+};
+
+// 7. Export
 module.exports = connectDB;
