@@ -1,14 +1,13 @@
-
-// 1. DNS Configuration
 const dns = require("node:dns");
 
-dns.setServers(["8.8.8.8", "8.8.4.4"]);
+// Use Windows DNS resolver
+dns.setServers(["10.86.169.121"]);
 
-// 2. Environment Variables
-const dotenv = require("dotenv");
-dotenv.config();
+require("dotenv").config();
+// 1. Environment Variables
+require("dotenv").config();
 
-// 3. Import Packages
+// 2. Import Packages
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -17,7 +16,7 @@ const { Server } = require("socket.io");
 const WebSocket = require("ws");
 const { rateLimit } = require("express-rate-limit");
 
-// 4. Import Routes, Database and Services
+// 3. Import Routes, Database and Services
 const connectDB = require("./config/db");
 
 const authRoutes = require("./routes/authRoutes");
@@ -32,10 +31,9 @@ const { syncMatches } = require("./controllers/cricketController");
 const Ball = require("./models/Ball");
 const { startBallSimulator } = require("./services/ballSimulator");
 
-// 5. Create Express App
+// 4. Create Express App
 const app = express();
 
-// 6. Security Middleware
 app.disable("x-powered-by");
 app.use(helmet());
 
@@ -49,10 +47,10 @@ app.use(cors({
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true }));
 
-// 7. Create HTTP Server
+// 5. Create HTTP Server
 const server = http.createServer(app);
 
-// 8. Create Socket.IO Server
+// 6. Create Socket.IO Server
 const io = new Server(server, {
     cors: {
         origin: frontendURL,
@@ -62,19 +60,17 @@ const io = new Server(server, {
 
 app.set("io", io);
 
-// 9. Create Standard WebSocket Server
+// 7. Standard WebSocket Server
 const wss = new WebSocket.Server({
     noServer: true,
     maxPayload: 1024
 });
 
-// Store connected WebSocket clients by match
 const matchClients = new Map();
 
-// Send one ball to a WebSocket client
+// Send one ball to WebSocket client
 const sendBall = (ws, ball) => {
     if (ws.readyState !== WebSocket.OPEN) return;
-
     if (ball.seq <= ws.lastSeq) return;
 
     ws.send(JSON.stringify({
@@ -86,9 +82,10 @@ const sendBall = (ws, ball) => {
     ws.lastSeq = ball.seq;
 };
 
-// Publish a new ball to standard WebSocket clients
+// Publish new ball
 const publishBall = (matchId, ball) => {
-    if (!matchId || !ball || !Number.isSafeInteger(Number(ball.seq))) {
+    if (!matchId || !ball ||
+        !Number.isSafeInteger(Number(ball.seq))) {
         return;
     }
 
@@ -107,7 +104,7 @@ const publishBall = (matchId, ball) => {
     });
 };
 
-// 10. WebSocket Upgrade Handler
+// 8. WebSocket Upgrade Handler
 server.on("upgrade", (request, socket, head) => {
     let url;
 
@@ -121,10 +118,8 @@ server.on("upgrade", (request, socket, head) => {
         return;
     }
 
-    // Let Socket.IO handle its own upgrade requests
-    if (url.pathname !== "/ws") {
-        return;
-    }
+    // Socket.IO handles its own upgrade requests
+    if (url.pathname !== "/ws") return;
 
     const matchId = url.searchParams.get("matchId");
     const sinceValue = url.searchParams.get("since") || "0";
@@ -136,9 +131,7 @@ server.on("upgrade", (request, socket, head) => {
         !Number.isSafeInteger(since) ||
         since < 0
     ) {
-        socket.write(
-            "HTTP/1.1 400 Bad Request\r\n\r\n"
-        );
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
         socket.destroy();
         return;
     }
@@ -153,7 +146,7 @@ server.on("upgrade", (request, socket, head) => {
     });
 });
 
-// 11. WebSocket Connection and Replay
+// 9. WebSocket Connection and Replay
 wss.on("connection", async (ws) => {
     const matchId = ws.matchId;
 
@@ -166,8 +159,6 @@ wss.on("connection", async (ws) => {
     }
 
     const clients = matchClients.get(matchId);
-
-    // Subscribe before reading history
     clients.add(ws);
 
     ws.on("close", () => {
@@ -185,7 +176,6 @@ wss.on("connection", async (ws) => {
     });
 
     try {
-        // Read all missed balls in sequence order
         const missedBalls = await Ball.find({
             matchId,
             seq: { $gt: ws.lastSeq }
@@ -195,11 +185,9 @@ wss.on("connection", async (ws) => {
 
         for (const ball of missedBalls) {
             if (ws.readyState !== WebSocket.OPEN) return;
-
             sendBall(ws, ball);
         }
 
-        // Drain live queue, including balls arriving while draining
         while (ws.readyState === WebSocket.OPEN) {
             ws.liveQueue.sort((a, b) => a.seq - b.seq);
 
@@ -208,12 +196,10 @@ wss.on("connection", async (ws) => {
 
             for (const ball of pendingBalls) {
                 if (ws.readyState !== WebSocket.OPEN) return;
-
                 sendBall(ws, ball);
             }
 
             if (ws.liveQueue.length === 0) {
-                // No await occurs between this check and setting false.
                 ws.isReplaying = false;
                 break;
             }
@@ -237,7 +223,7 @@ wss.on("connection", async (ws) => {
     }
 });
 
-// 12. Socket.IO Connection
+// 10. Socket.IO Connection
 io.on("connection", (socket) => {
     console.log("Socket.IO connected:", socket.id);
 
@@ -247,7 +233,6 @@ io.on("connection", (socket) => {
         }
 
         const room = `match:${matchId.trim()}`;
-
         socket.join(room);
 
         console.log(`${socket.id} joined ${room}`);
@@ -266,7 +251,7 @@ io.on("connection", (socket) => {
     });
 });
 
-// 13. Authentication Rate Limiter
+// 11. Authentication Rate Limiter
 const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 30,
@@ -278,14 +263,15 @@ const authLimiter = rateLimit({
     }
 });
 
-// 14. Health Check
+// 12. Health Check
 app.get("/api/health", (req, res) => {
     res.status(200).json({
-        status: "ok"
+        status: "ok",
+        service: "Krikbuzz Live Backend"
     });
 });
 
-// 15. API Routes
+// 13. API Routes
 app.use("/api/matches", ballRoutes);
 app.use("/api/matches", chatRoutes);
 app.use("/api/matches", predictionRoutes);
@@ -294,7 +280,7 @@ app.use("/api/matches", matchRoutes);
 app.use("/api/cricket", cricketRoutes);
 app.use("/api/ai", aiRoutes);
 
-// 16. 404 Handler
+// 14. 404 Handler
 app.use((req, res) => {
     res.status(404).json({
         success: false,
@@ -302,7 +288,7 @@ app.use((req, res) => {
     });
 });
 
-// 17. Global Error Handler
+// 15. Global Error Handler
 app.use((err, req, res, next) => {
     console.error("Error:", err);
 
@@ -311,13 +297,14 @@ app.use((err, req, res, next) => {
     res.status(statusCode).json({
         success: false,
         message:
-            statusCode === 500 && process.env.NODE_ENV === "production"
+            statusCode === 500 &&
+            process.env.NODE_ENV === "production"
                 ? "Internal Server Error"
                 : err.message || "Something went wrong"
     });
 });
 
-// 18. Automatic Score Refresh
+// 16. Automatic Cricket Score Refresh
 let isRefreshing = false;
 
 const refreshScores = async () => {
@@ -327,9 +314,7 @@ const refreshScores = async () => {
 
     try {
         console.log("Fetching latest cricket scores...");
-
         await syncMatches(io);
-
         console.log("Automatic score refresh completed");
     } catch (error) {
         console.error("Automatic refresh error:", error.message);
@@ -338,7 +323,7 @@ const refreshScores = async () => {
     }
 };
 
-// 19. Start Server
+// 17. Start Server
 const startServer = async () => {
     try {
         if (!process.env.MONGO_URI || !process.env.JWT_SECRET) {
@@ -352,21 +337,35 @@ const startServer = async () => {
         server.listen(PORT, () => {
             console.log("--------------------------------");
             console.log("Krikbuzz Live Backend Started");
-            console.log(`Server: http://localhost:${PORT}`);
-            console.log(`Health: http://localhost:${PORT}/api/health`);
+            console.log(`Port: ${PORT}`);
             console.log("MongoDB: Connected");
             console.log("Socket.IO: Ready");
             console.log("Standard WebSocket: /ws");
             console.log("AI Assistant: Ready");
-            console.log("Automatic Score Refresh: Enabled");
-            console.log("Refresh Interval: 60 Seconds");
             console.log("--------------------------------");
 
-            refreshScores();
+            // External Cricket API refresh is OFF by default.
+            // Enable it from Render environment variables when quota is available.
+            if (process.env.ENABLE_CRICKET_REFRESH === "true") {
+                console.log("Automatic Score Refresh: Enabled");
 
-            setInterval(refreshScores, 60000);
+                refreshScores();
 
+                const refreshInterval =
+                    Number(process.env.CRICKET_REFRESH_INTERVAL) || 300000;
+
+                setInterval(refreshScores, refreshInterval);
+
+                console.log(
+                    `Refresh Interval: ${refreshInterval / 1000} seconds`
+                );
+            } else {
+                console.log("Automatic Cricket API Refresh: Disabled");
+            }
+
+            // Demo simulator remains enabled
             startBallSimulator(io);
+            console.log("Demo Ball Simulator: Started");
         });
 
     } catch (error) {
@@ -375,10 +374,10 @@ const startServer = async () => {
     }
 };
 
-// 20. Run Application
+// 18. Run Application
 startServer();
 
-// Export for simulator integration and testing
+// Export
 module.exports = {
     app,
     server,
